@@ -26,6 +26,17 @@ import fastmcp
 import httpx
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.stdio import stdio_server
+from mcp.shared.message import SessionMessage
+from mcp.types import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    ErrorData,
+    JSONRPCError,
+    JSONRPCMessage,
+    JSONRPCRequest,
+    JSONRPCResponse,
+    RequestId,
+)
 
 from re_mcp import get_version, resolve_log_file
 from re_mcp._process import IS_WINDOWS, pid_alive
@@ -269,6 +280,78 @@ async def _forward(
         await writer.aclose()
 
 
+def _error_reply(request_id: RequestId, code: int, message: str) -> SessionMessage:
+    error = ErrorData(code=code, message=message, data="")
+    return SessionMessage(JSONRPCMessage(JSONRPCError(jsonrpc="2.0", id=request_id, error=error)))
+
+
+async def _client_messages(
+    reader: anyio.abc.ObjectReceiveStream,
+    stdio_write: anyio.abc.ObjectSendStream,
+    pending: set[RequestId],
+):
+    """Yield client messages for the daemon, recording request ids in *pending*.
+
+    Pre-``initialize`` traffic is handled locally: the daemon rejects any
+    sessionless POST other than ``initialize`` with HTTP 400, which would kill
+    the bridge. Newer clients (Antigravity) probe with ``server/discover`` first
+    and fall back to ``initialize`` on an error, so reply the way direct stdio
+    mode does and drop early notifications.
+    """
+    initialized = False
+    async for item in reader:
+        if isinstance(item, Exception):
+            yield item
+            continue
+        root = item.message.root
+        is_request = isinstance(root, JSONRPCRequest)
+        if not initialized and not is_request:
+            log.debug("Dropping pre-initialize message: %s", getattr(root, "method", root))
+            continue
+        if not initialized and root.method != "initialize":
+            log.debug("Rejecting pre-initialize request: %s", root.method)
+            await stdio_write.send(
+                _error_reply(root.id, INVALID_PARAMS, "Invalid request parameters")
+            )
+            continue
+        initialized = True
+        if is_request:
+            pending.add(root.id)
+        yield item
+
+
+async def _server_messages(reader: anyio.abc.ObjectReceiveStream, pending: set[RequestId]):
+    """Yield daemon messages, clearing answered request ids from *pending*."""
+    async for item in reader:
+        if not isinstance(item, Exception) and isinstance(
+            item.message.root, JSONRPCResponse | JSONRPCError
+        ):
+            pending.discard(item.message.root.id)
+        yield item
+
+
+async def _answer_after_disconnect(
+    stdio_read: anyio.abc.ObjectReceiveStream,
+    stdio_write: anyio.abc.ObjectSendStream,
+    pending: set[RequestId],
+) -> None:
+    """Fail every unanswered and future request until the client hangs up.
+
+    The proxy can't exit early: stdin is read on a thread that cancellation
+    can't interrupt, so the client would otherwise wait on replies that never
+    come.
+    """
+    message = "re-mcp proxy lost its connection to the daemon; restart this MCP server"
+    if pending:
+        log.error("Daemon connection lost with %d request(s) in flight", len(pending))
+    for request_id in pending:
+        await stdio_write.send(_error_reply(request_id, INTERNAL_ERROR, message))
+    pending.clear()
+    async for item in stdio_read:
+        if not isinstance(item, Exception) and isinstance(item.message.root, JSONRPCRequest):
+            await stdio_write.send(_error_reply(item.message.root.id, INTERNAL_ERROR, message))
+
+
 async def _keepalive(http_client: httpx.AsyncClient, base_url: str) -> None:
     """Send periodic keepalive pings to prevent daemon idle shutdown."""
     url = f"{base_url}/health"
@@ -293,26 +376,38 @@ async def _bridge(state: dict) -> None:
         headers=headers,
         timeout=httpx.Timeout(_HTTP_CONNECT_TIMEOUT, read=_HTTP_READ_TIMEOUT),
     )
-    async with (
-        http_client,
-        stdio_server() as (stdio_read, stdio_write),
-        streamable_http_client(url, http_client=http_client) as (
-            http_read,
-            http_write,
-            _,
-        ),
-        anyio.create_task_group() as tg,
-    ):
-        tg.start_soon(_keepalive, http_client, base_url)
+    pending: set[RequestId] = set()
+    async with http_client, stdio_server() as (stdio_read, stdio_write):
         try:
-            # Inner group scopes the forwarding tasks; when either direction
-            # closes, the inner group exits and the finally cancels the
-            # outer group's keepalive task.
-            async with anyio.create_task_group() as forward_tg:
-                forward_tg.start_soon(_forward, stdio_read, http_write, "stdio->http")
-                forward_tg.start_soon(_forward, http_read, stdio_write, "http->stdio")
-        finally:
-            tg.cancel_scope.cancel()
+            async with (
+                streamable_http_client(url, http_client=http_client) as (
+                    http_read,
+                    http_write,
+                    _,
+                ),
+                anyio.create_task_group() as tg,
+            ):
+                tg.start_soon(_keepalive, http_client, base_url)
+                try:
+                    # Inner group scopes the forwarding tasks; when either direction
+                    # closes, the inner group exits and the finally cancels the
+                    # outer group's keepalive task.
+                    async with anyio.create_task_group() as forward_tg:
+                        client_messages = _client_messages(stdio_read, stdio_write, pending)
+                        server_messages = _server_messages(http_read, pending)
+                        forward_tg.start_soon(_forward, client_messages, http_write, "stdio->http")
+                        # clone so _forward closing it doesn't stop us replying later
+                        forward_tg.start_soon(
+                            _forward, server_messages, stdio_write.clone(), "http->stdio"
+                        )
+                finally:
+                    tg.cancel_scope.cancel()
+        except Exception:
+            # a failed POST (daemon gone, HTTP error, read timeout) raises out of
+            # the mcp client and takes the whole bridge down with it
+            log.exception("Daemon connection failed")
+        async with stdio_write:
+            await _answer_after_disconnect(stdio_read, stdio_write, pending)
 
 
 # ---------------------------------------------------------------------------

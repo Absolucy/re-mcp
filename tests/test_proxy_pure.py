@@ -17,10 +17,16 @@ import threading
 import time
 from unittest.mock import MagicMock, patch
 
+import anyio
 import pytest
+from mcp.shared.message import SessionMessage
+from mcp.types import JSONRPCError, JSONRPCMessage
 from re_mcp.proxy import (
+    _answer_after_disconnect,
+    _client_messages,
     _ensure_daemon,
     _lock_path,
+    _server_messages,
     _spawn_daemon,
     _spawn_lock,
     _stop_daemon,
@@ -431,3 +437,76 @@ class TestStop:
             assert stop(IDABackend) is True
         mock_stop.assert_called_once_with(state)
         mock_remove.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Pre-initialize handling
+# ---------------------------------------------------------------------------
+
+
+def _msg(payload: dict) -> SessionMessage:
+    return SessionMessage(JSONRPCMessage.model_validate(payload))
+
+
+@pytest.mark.asyncio
+async def test_pre_initialize_traffic_answered_locally():
+    """Antigravity's handshake: discover + notification before initialize."""
+    incoming = [
+        _msg({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}}),
+        _msg({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}),
+        _msg({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}}),
+        _msg({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        _msg({"jsonrpc": "2.0", "id": 3, "method": "server/discover", "params": {}}),
+    ]
+    stdio_send, stdio_recv = anyio.create_memory_object_stream(10)
+    pending = set()
+
+    forwarded = [m async for m in _client_messages(_stream(incoming), stdio_send, pending)]
+    stdio_send.close()
+    replies = [m async for m in stdio_recv]
+
+    assert forwarded == incoming[2:]
+    assert _error_ids(replies) == [1]
+    assert pending == {2, 3}
+
+
+def _stream(messages: list[SessionMessage]):
+    send, recv = anyio.create_memory_object_stream(len(messages))
+    for m in messages:
+        send.send_nowait(m)
+    send.close()
+    return recv
+
+
+def _error_ids(replies: list[SessionMessage]) -> list:
+    assert all(isinstance(r.message.root, JSONRPCError) for r in replies)
+    return [r.message.root.id for r in replies]
+
+
+@pytest.mark.asyncio
+async def test_server_responses_clear_pending():
+    pending = {1, 2}
+    # daemon-initiated request reusing id 2 must not count as answering ours
+    incoming = [
+        _msg({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        _msg({"jsonrpc": "2.0", "id": 2, "method": "roots/list"}),
+    ]
+    forwarded = [m async for m in _server_messages(_stream(incoming), pending)]
+    assert forwarded == incoming
+    assert pending == {2}
+
+
+@pytest.mark.asyncio
+async def test_after_disconnect_every_request_gets_an_error():
+    pending = {7}
+    later = [
+        _msg({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}),
+        _msg({"jsonrpc": "2.0", "id": 8, "method": "tools/list"}),
+    ]
+    stdio_send, stdio_recv = anyio.create_memory_object_stream(10)
+
+    await _answer_after_disconnect(_stream(later), stdio_send, pending)
+    stdio_send.close()
+
+    assert _error_ids([m async for m in stdio_recv]) == [7, 8]
+    assert pending == set()
